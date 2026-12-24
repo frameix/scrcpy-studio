@@ -129,6 +129,7 @@ class StudioAppWindow(Adw.ApplicationWindow):
         self._updating_lens_combos: bool = False
         self._camera_switch_seq: int = 0
         self._v4l2_label_sync_busy: bool = False
+        self._last_webcam_error: Optional[str] = None
 
         self.device_screen_size = (1080, 2336)
         self.stream_aspect_w = 1080
@@ -273,7 +274,9 @@ class StudioAppWindow(Adw.ApplicationWindow):
         root_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         root_box.set_hexpand(True)
         root_box.set_vexpand(True)
-        self.set_content(root_box)
+        self.toast_overlay = Adw.ToastOverlay()
+        self.toast_overlay.set_child(root_box)
+        self.set_content(self.toast_overlay)
 
         # --- Unified Header Bar ---
         self.header = Adw.HeaderBar()
@@ -533,8 +536,8 @@ class StudioAppWindow(Adw.ApplicationWindow):
                         "Crea un dispositivo virtual en Linux (/dev/video) reconocido por navegadores y programas de streaming.",
                     ),
                     (
-                        "Renombrar en RAM",
-                        "Asigna el nombre de tu teléfono a la webcam en memoria volátil (devtmpfs) sin tocar archivos de disco ni dejar residuos.",
+                        "Activación bajo demanda (en RAM)",
+                        "Carga el driver v4l2loopback y asigna el nombre de tu teléfono solo cuando activas la webcam, sin tocar archivos de arranque ni dejar cámaras vacías en el sistema.",
                     ),
                 ],
             )
@@ -1720,23 +1723,36 @@ class StudioAppWindow(Adw.ApplicationWindow):
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def _show_toast(self, message: str, timeout: int = 5):
+        if getattr(self, "toast_overlay", None) is not None:
+            toast = Adw.Toast.new(message)
+            toast.set_timeout(timeout)
+            self.toast_overlay.add_toast(toast)
+
     def _on_enable_dynamic_v4l2_clicked(self, _):
         desired = (
             self.selected_device.webcam_label
             if (self.selected_device and self.selected_device.is_ready)
-            else "scrcpy-studio"
+            else "Scrcpy Studio"
         )
+        self._last_webcam_error = None
         self.btn_enable_dyn_name.set_sensitive(False)
-        self.webcam_name_row.set_subtitle("⏳ Solicitando permiso único del sistema (Polkit)...")
+        self.webcam_name_row.set_subtitle(
+            "⏳ Solicitando permiso del sistema (Polkit) para activar v4l2loopback..."
+        )
 
         def _worker():
-            ok, msg = self.runner.enable_dynamic_v4l2_permissions_pkexec(desired)
+            ok, msg = self.runner.ensure_v4l2_ready_pkexec(desired)
 
             def _done():
                 self.btn_enable_dyn_name.set_sensitive(True)
-                self._refresh_webcam_ui_state()
                 if not ok:
-                    self.webcam_name_row.set_subtitle(f"⚠️ {msg}")
+                    self._last_webcam_error = msg
+                    self._show_toast(msg)
+                else:
+                    self._last_webcam_error = None
+                    self._show_toast(f"Cámara virtual lista · {msg}", timeout=3)
+                self._refresh_webcam_ui_state()
                 return False
 
             GLib.idle_add(_done)
@@ -1744,14 +1760,18 @@ class StudioAppWindow(Adw.ApplicationWindow):
         threading.Thread(target=_worker, daemon=True).start()
 
     def _refresh_webcam_ui_state(self):
+        v4l2_status = self.runner.get_v4l2_status()
         dyn_ready = self.runner.can_manage_dynamic_label()
-        self.btn_enable_dyn_name.set_visible(not dyn_ready)
+        has_sink = self.runner.has_writable_v4l2_sink()
 
+        if has_sink:
+            self.runner.v4l2_device = self.runner.find_v4l2_loopback()
         cur_dev = self.runner.v4l2_device
         cur_lbl = self.runner.get_v4l2_device_label(cur_dev)
         self.runner.v4l2_label = cur_lbl
 
         if self.runner.is_running and self.active_session_mode == "webcam":
+            self.btn_enable_dyn_name.set_visible(False)
             side = (
                 f"Lente ID {self.active_camera_id}"
                 if self.active_camera_id is not None
@@ -1764,7 +1784,58 @@ class StudioAppWindow(Adw.ApplicationWindow):
             )
             return
 
-        if dyn_ready:
+        if v4l2_status == "not_installed":
+            self.btn_enable_dyn_name.set_visible(False)
+            self.webcam_name_row.set_title("⚠️ Falta el driver v4l2loopback")
+            self.webcam_name_row.set_subtitle(
+                "Instala 'v4l2loopback-dkms' para tu kernel actual (ej: sudo pacman -S v4l2loopback-dkms)"
+            )
+            return
+
+        if v4l2_status == "not_loaded":
+            self.btn_enable_dyn_name.set_label("Activar driver")
+            self.btn_enable_dyn_name.set_tooltip_text(
+                "Carga v4l2loopback en memoria RAM bajo demanda (sin modificar el arranque)"
+            )
+            self.btn_enable_dyn_name.set_visible(True)
+            if self._last_webcam_error:
+                self.webcam_name_row.set_title("⚠️ No se pudo activar la Webcam")
+                self.webcam_name_row.set_subtitle(self._last_webcam_error)
+            else:
+                self.webcam_name_row.set_title("🎥 Driver virtual en reposo (Bajo demanda)")
+                self.webcam_name_row.set_subtitle(
+                    "Al pulsar 'Activar Webcam' se cargará automáticamente en RAM (1 sola autorización por sesión)"
+                )
+            return
+
+        if v4l2_status == "needs_permissions":
+            self.btn_enable_dyn_name.set_label("Autorizar acceso")
+            self.btn_enable_dyn_name.set_tooltip_text(
+                "Concede permisos de lectura/escritura en RAM al dispositivo virtual v4l2loopback"
+            )
+            self.btn_enable_dyn_name.set_visible(True)
+            if self._last_webcam_error:
+                self.webcam_name_row.set_title("⚠️ Sin permisos en cámara virtual")
+                self.webcam_name_row.set_subtitle(self._last_webcam_error)
+            else:
+                self.webcam_name_row.set_title("🔒 Driver cargado · Requiere permiso")
+                self.webcam_name_row.set_subtitle(
+                    "Autoriza el acceso en RAM (Polkit) o pulsa 'Activar Webcam' para concederlo automáticamente"
+                )
+            return
+
+        # v4l2_status == "ready"
+        self.btn_enable_dyn_name.set_visible(not dyn_ready)
+        if not dyn_ready:
+            self.btn_enable_dyn_name.set_label("Renombrar en RAM")
+            self.btn_enable_dyn_name.set_tooltip_text(
+                "Renombra la cámara virtual temporalmente en memoria RAM (ioctl) sin tocar archivos de arranque ni el disco"
+            )
+
+        if self._last_webcam_error:
+            self.webcam_name_row.set_title("⚠️ La Webcam se detuvo con un error")
+            self.webcam_name_row.set_subtitle(self._last_webcam_error)
+        elif dyn_ready:
             preview_lbl = (
                 self.runner.sanitize_card_label(self.selected_device.webcam_label)
                 if (self.selected_device and self.selected_device.is_ready)
@@ -2076,6 +2147,8 @@ class StudioAppWindow(Adw.ApplicationWindow):
         self._save_current_preferences()
 
     def _on_headless_webcam_ready(self, _v4l2_dev: str):
+        self.btn_enable_dyn_name.set_sensitive(True)
+        self._last_webcam_error = None
         self._refresh_webcam_ui_state()
         return False
 
@@ -2163,15 +2236,50 @@ class StudioAppWindow(Adw.ApplicationWindow):
 
         # --- 2. Headless Direct Webcam Mode (Meet / OBS / Discord — Zero extra windows, zero local video CPU) ---
         if mode == "webcam":
+            self._last_webcam_error = None
             self._switch_to_view("settings")
+            self.btn_connect.set_sensitive(False)
+            self.btn_enable_dyn_name.set_sensitive(False)
             self.btn_disconnect.set_visible(True)
             self.webcam_name_row.set_title("⏳ Iniciando Webcam...")
             self.webcam_name_row.set_subtitle(
-                "Conectando cámara del celular con /dev/video..."
+                "Verificando driver virtual v4l2loopback..."
             )
             seq = self._camera_switch_seq
 
             def _webcam_worker():
+                v4l2_status = self.runner.get_v4l2_status(refresh_installed=True)
+                if v4l2_status == "not_installed":
+                    msg = (
+                        "Falta el driver v4l2loopback-dkms para este kernel. "
+                        "Instálalo (ej: sudo pacman -S v4l2loopback-dkms) y reintenta."
+                    )
+                    self.runner.last_error = msg
+                    if seq == self._camera_switch_seq:
+                        GLib.idle_add(self._on_session_stopped)
+                    return
+
+                if v4l2_status in ("not_loaded", "needs_permissions"):
+                    GLib.idle_add(
+                        self.webcam_name_row.set_subtitle,
+                        "⏳ Solicitando autorización (Polkit) para activar el driver virtual en RAM...",
+                    )
+                    ready_ok, ready_msg = self.runner.ensure_v4l2_ready_pkexec(
+                        config.device_label
+                    )
+                    if not ready_ok:
+                        self.runner.last_error = ready_msg
+                        if seq == self._camera_switch_seq:
+                            GLib.idle_add(self._on_session_stopped)
+                        return
+
+                if seq != self._camera_switch_seq:
+                    return
+
+                GLib.idle_add(
+                    self.webcam_name_row.set_subtitle,
+                    "Conectando cámara del celular con /dev/video...",
+                )
                 ok = self.runner.start_session(
                     config,
                     on_stream_ready=lambda dev: GLib.idle_add(
@@ -2206,6 +2314,8 @@ class StudioAppWindow(Adw.ApplicationWindow):
 
     def _on_disconnect_clicked(self, _):
         self._camera_switch_seq += 1
+        self._last_webcam_error = None
+        self.runner.last_error = None
         self._stop_gstreamer()
         if self.runner.is_running:
             self.runner.stop_session()
@@ -2216,8 +2326,15 @@ class StudioAppWindow(Adw.ApplicationWindow):
         self.spinner.stop()
         self.video_picture.set_paintable(None)
         self._latest_frame = None
+        self.btn_enable_dyn_name.set_sensitive(True)
         self.btn_connect.set_label("▶ CONECTAR E INICIAR")
         self.btn_disconnect.set_visible(False)
+        err = self.runner.last_error
+        self.runner.last_error = None
+        if err:
+            if self.active_session_mode == "webcam":
+                self._last_webcam_error = err
+            self._show_toast(err, timeout=6)
         self._switch_to_view("settings")
         self._refresh_otg_ui_state()
         self.set_visible(True)

@@ -19,6 +19,8 @@ depends=(
 )
 optdepends=(
     'v4l2loopback-dkms: Virtual webcam output support'
+    'v4l-utils: Virtual webcam format configuration (v4l2-ctl)'
+    'polkit: On-demand virtual webcam driver activation (pkexec)'
     'gst-plugins-bad: Hardware video decoding acceleration'
     'hyprland: Dynamic aspect-ratio window management on Wayland'
 )

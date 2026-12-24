@@ -6,10 +6,12 @@ import fcntl
 import os
 import pty
 import re
+import shutil
 import signal
 import subprocess
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -71,6 +73,8 @@ class StudioSessionConfig:
 
 class ScrcpyRunner:
     _CTL_PATH = "/dev/v4l2loopback"
+    _MODULE_SYSFS = "/sys/module/v4l2loopback"
+    _v4l2_installed_cache: Optional[bool] = None
 
     def __init__(self):
         self.process: Optional[subprocess.Popen] = None
@@ -78,9 +82,11 @@ class ScrcpyRunner:
         self.session_config: Optional[StudioSessionConfig] = None
         self.v4l2_device: str = self.find_v4l2_loopback()
         self.v4l2_label: str = self.get_v4l2_device_label(self.v4l2_device)
+        self.last_error: Optional[str] = None
         self._on_stream_ready: Optional[Callable[[str], None]] = None
         self._on_stop_callback: Optional[Callable[[], None]] = None
         self._stream_notified: bool = False
+        self._stop_requested: bool = False
 
     @staticmethod
     def _list_virtual_v4l2_nodes() -> List[Tuple[int, str, str]]:
@@ -137,11 +143,82 @@ class ScrcpyRunner:
         return raw_bytes[:31].decode("utf-8", errors="ignore").strip() or "Scrcpy Studio"
 
     @classmethod
+    def is_v4l2loopback_loaded(cls) -> bool:
+        """True when the `v4l2loopback` kernel module is currently loaded in RAM."""
+        return os.path.exists(cls._MODULE_SYSFS) or os.path.exists(cls._CTL_PATH)
+
+    @classmethod
+    def is_v4l2loopback_installed(cls, refresh: bool = False) -> bool:
+        """True when `v4l2loopback` is built/available for the currently running kernel."""
+        if cls.is_v4l2loopback_loaded():
+            cls._v4l2_installed_cache = True
+            return True
+        if not refresh and cls._v4l2_installed_cache is True:
+            return True
+
+        modinfo_bin = (
+            shutil.which("modinfo")
+            or ("/usr/sbin/modinfo" if os.path.exists("/usr/sbin/modinfo") else None)
+            or ("/sbin/modinfo" if os.path.exists("/sbin/modinfo") else None)
+        )
+        if modinfo_bin:
+            try:
+                res = subprocess.run(
+                    [modinfo_bin, "-n", "v4l2loopback"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    cls._v4l2_installed_cache = True
+                    return True
+            except Exception:
+                pass
+
+        # Fallback: check `/lib/modules/<uname -r>` directly
+        try:
+            krel = os.uname().release
+            mod_root = Path("/lib/modules") / krel
+            if mod_root.exists():
+                for _ in mod_root.rglob("v4l2loopback.ko*"):
+                    cls._v4l2_installed_cache = True
+                    return True
+        except Exception:
+            pass
+
+        cls._v4l2_installed_cache = False
+        return False
+
+    @classmethod
+    def has_writable_v4l2_sink(cls) -> bool:
+        """True when at least one virtual `v4l2loopback` `/dev/videoN` exists and is R/W."""
+        for _, dev_path, _ in cls._list_virtual_v4l2_nodes():
+            if os.access(dev_path, os.R_OK | os.W_OK):
+                return True
+        return False
+
+    @classmethod
     def can_manage_dynamic_label(cls) -> bool:
-        """True when `/dev/v4l2loopback` exists and is writable by the user (`video` group)."""
+        """True when `/dev/v4l2loopback` exists and is writable by the user."""
         return os.path.exists(cls._CTL_PATH) and os.access(
             cls._CTL_PATH, os.R_OK | os.W_OK
         )
+
+    @classmethod
+    def get_v4l2_status(cls, refresh_installed: bool = False) -> str:
+        """Return overall virtual webcam driver state:
+        - 'ready': module loaded and a writable virtual sink (or control ioctl) is ready.
+        - 'needs_permissions': module loaded, but user lacks R/W access or no node exists yet.
+        - 'not_loaded': module installed for current kernel, waiting for on-demand load.
+        - 'not_installed': `v4l2loopback` kernel module is missing for this kernel.
+        """
+        if cls.has_writable_v4l2_sink() or cls.can_manage_dynamic_label():
+            return "ready"
+        if cls.is_v4l2loopback_loaded():
+            return "needs_permissions"
+        if cls.is_v4l2loopback_installed(refresh=refresh_installed):
+            return "not_loaded"
+        return "not_installed"
 
     def ensure_v4l2_device_for_phone(self, desired_label: str) -> Tuple[str, str]:
         """Dynamically assign the connected phone's name to the virtual V4L2 camera via `/dev/v4l2loopback`.
@@ -246,30 +323,90 @@ class ScrcpyRunner:
                 except OSError:
                     pass
 
-    def enable_dynamic_v4l2_permissions_pkexec(
-        self, initial_label: str = "scrcpy-studio"
+    def ensure_v4l2_ready_pkexec(
+        self, initial_label: str = "Scrcpy Studio"
     ) -> Tuple[bool, str]:
-        """Volatile in-RAM permission grant for `/dev/v4l2loopback` without touching boot or disk config files."""
+        """On-demand OBS-style activation: loads `v4l2loopback` in RAM if needed and grants
+        volatile R/W permissions to the current user without touching `/etc` or boot config."""
+        if not self.is_v4l2loopback_installed(refresh=True):
+            return (
+                False,
+                "Falta el driver v4l2loopback para este kernel. Instala 'v4l2loopback-dkms' y reintenta.",
+            )
+
+        if not shutil.which("pkexec"):
+            return (
+                False,
+                "No se encontró Polkit (pkexec). Carga el módulo manualmente con: sudo modprobe v4l2loopback exclusive_caps=1",
+            )
+
+        clean_label = self.sanitize_card_label(initial_label)
+        target_uid = str(os.getuid())
+
         script = (
+            'export PATH="/usr/sbin:/sbin:/usr/bin:/bin:$PATH"; '
             "set -e; "
+            'LABEL="$1"; '
+            'TARGET_UID="$2"; '
+            "if [ ! -d /sys/module/v4l2loopback ] && [ ! -e /dev/v4l2loopback ]; then "
+            '  modprobe v4l2loopback devices=1 video_nr=4 exclusive_caps=1 card_label="$LABEL"; '
+            "fi; "
+            "i=0; "
+            'while [ ! -e /dev/v4l2loopback ] && [ "$i" -lt 24 ]; do '
+            "  sleep 0.05; "
+            "  i=$((i + 1)); "
+            "done; "
             "if [ -e /dev/v4l2loopback ]; then "
-            "  chgrp video /dev/v4l2loopback && chmod 0660 /dev/v4l2loopback; "
-            "fi"
+            "  chgrp video /dev/v4l2loopback 2>/dev/null || true; "
+            "  chmod 0660 /dev/v4l2loopback 2>/dev/null || true; "
+            "  if command -v setfacl >/dev/null 2>&1; then "
+            '    setfacl -m "u:${TARGET_UID}:rw" /dev/v4l2loopback 2>/dev/null || true; '
+            "  fi; "
+            "fi; "
+            "for d in /sys/devices/virtual/video4linux/video*; do "
+            '  [ -d "$d" ] || continue; '
+            '  dev="/dev/$(basename "$d")"; '
+            '  [ -e "$dev" ] || continue; '
+            '  chgrp video "$dev" 2>/dev/null || true; '
+            '  chmod 0660 "$dev" 2>/dev/null || true; '
+            "  if command -v setfacl >/dev/null 2>&1; then "
+            '    setfacl -m "u:${TARGET_UID}:rw" "$dev" 2>/dev/null || true; '
+            "  fi; "
+            "done"
         )
         try:
             res = subprocess.run(
-                ["pkexec", "sh", "-c", script],
+                ["pkexec", "sh", "-c", script, "_", clean_label, target_uid],
                 capture_output=True,
                 text=True,
                 timeout=60,
             )
-            if res.returncode == 0 and self.can_manage_dynamic_label():
-                dev, lbl = self.ensure_v4l2_device_for_phone(initial_label)
-                return True, f"Activado: {lbl} ({dev})"
+            if res.returncode == 0 and (
+                self.can_manage_dynamic_label() or self.has_writable_v4l2_sink()
+            ):
+                dev, lbl = self.ensure_v4l2_device_for_phone(clean_label)
+                if os.path.exists(dev) and os.access(dev, os.R_OK | os.W_OK):
+                    return True, f"Activado: {lbl} ({dev})"
+                return (
+                    False,
+                    f"El módulo cargó, pero sin permisos de escritura en {dev}.",
+                )
+
+            if res.returncode in (126, 127):
+                return False, "Autorización cancelada por el usuario."
+
             err = (res.stderr or res.stdout or "").strip()
-            return False, err or "No se completó la autorización Polkit"
+            return False, err or "No se pudo activar el driver virtual v4l2loopback."
+        except subprocess.TimeoutExpired:
+            return False, "Tiempo de espera agotado esperando autorización Polkit."
         except Exception as e:
             return False, str(e)
+
+    def enable_dynamic_v4l2_permissions_pkexec(
+        self, initial_label: str = "scrcpy-studio"
+    ) -> Tuple[bool, str]:
+        """Backward-compatible wrapper for on-demand v4l2loopback activation + permissions."""
+        return self.ensure_v4l2_ready_pkexec(initial_label)
 
     @property
     def is_running(self) -> bool:
@@ -322,14 +459,11 @@ class ScrcpyRunner:
             self.stop_session()
 
         self.session_config = config
+        self.last_error = None
         self._on_stream_ready = on_stream_ready
         self._on_stop_callback = on_stop
         self._stream_notified = False
-        self.v4l2_device, self.v4l2_label = self.ensure_v4l2_device_for_phone(
-            config.device_label
-        )
-
-        self._prepare_v4l2_sink(config)
+        self._stop_requested = False
 
         bitrate = "16M"
         if config.mode in ("camera", "webcam") and "x" in config.resolution:
@@ -429,6 +563,25 @@ class ScrcpyRunner:
             self.v4l2_device, self.v4l2_label = self.ensure_v4l2_device_for_phone(
                 config.device_label
             )
+            virtual_devs = {d for _, d, _ in self._list_virtual_v4l2_nodes()}
+            if (
+                self.v4l2_device not in virtual_devs
+                or not os.path.exists(self.v4l2_device)
+            ):
+                self.last_error = (
+                    "El driver virtual v4l2loopback no está activo. "
+                    "Actívalo para crear la cámara virtual."
+                )
+                print(f"[ScrcpyRunner] Pre-flight failed: {self.last_error}")
+                return False
+            if not os.access(self.v4l2_device, os.R_OK | os.W_OK):
+                self.last_error = (
+                    f"Sin permisos de escritura en {self.v4l2_device}. "
+                    "Autoriza el acceso al driver virtual."
+                )
+                print(f"[ScrcpyRunner] Pre-flight failed: {self.last_error}")
+                return False
+
             self._prepare_v4l2_sink(config)
             cmd = [
                 "scrcpy",
@@ -513,10 +666,12 @@ class ScrcpyRunner:
             self.stop_session()
 
         self.session_config = None
+        self.last_error = None
         self.current_recording_path = None
         self._on_stream_ready = None
         self._on_stop_callback = on_stop
         self._stream_notified = True
+        self._stop_requested = False
 
         cmd: List[str] = [
             "scrcpy",
@@ -557,7 +712,9 @@ class ScrcpyRunner:
             self._on_stream_ready(self.v4l2_device)
 
     def _monitor_pty_stdout(self, proc: subprocess.Popen, master_fd: int) -> None:
-        """Read unbuffered PTY output from scrcpy to detect exact V4L2 sink start."""
+        """Read unbuffered PTY output from scrcpy to detect exact V4L2 sink start and errors."""
+        recent_lines: deque[str] = deque(maxlen=8)
+        error_lines: List[str] = []
         try:
             with os.fdopen(
                 master_fd, "r", encoding="utf-8", errors="replace", buffering=1
@@ -567,6 +724,9 @@ class ScrcpyRunner:
                     if not line_clean:
                         continue
                     print(f"[scrcpy] {line_clean}")
+                    recent_lines.append(line_clean)
+                    if "error:" in line_clean.lower():
+                        error_lines.append(line_clean)
 
                     if not self._stream_notified and (
                         "v4l2 sink started" in line_clean.lower()
@@ -585,8 +745,15 @@ class ScrcpyRunner:
             print(f"[ScrcpyRunner] Monitor error: {e}")
         finally:
             HyprlandRulesManager.stop_scrcpy_watcher()
-            proc.wait()
+            rc = proc.wait()
             if self.process == proc:
+                if rc != 0 and not self._stop_requested:
+                    if error_lines:
+                        self.last_error = error_lines[-1]
+                    elif recent_lines:
+                        self.last_error = recent_lines[-1]
+                    else:
+                        self.last_error = f"scrcpy finalizó inesperadamente (código {rc})."
                 self.process = None
                 if self._on_stop_callback:
                     try:
@@ -597,6 +764,7 @@ class ScrcpyRunner:
     def stop_session(self) -> None:
         """Safely terminate scrcpy so recordings finalize without corrupting MP4 headers."""
         HyprlandRulesManager.stop_scrcpy_watcher()
+        self._stop_requested = True
         proc = self.process
         self.process = None
         if proc and proc.poll() is None:
